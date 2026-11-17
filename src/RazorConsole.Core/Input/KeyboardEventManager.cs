@@ -89,7 +89,7 @@ internal sealed class KeyboardEventManager
                     await DispatchKeyboardEventAsync(initialTarget, "onkeypress", keyInfo, token).ConfigureAwait(false);
                 }
 
-                await HandleTextInputAsync(keyInfo, token).ConfigureAwait(false);
+                await HandleTextInputAsync(initialTarget, keyInfo, token).ConfigureAwait(false);
                 break;
         }
 
@@ -119,9 +119,11 @@ internal sealed class KeyboardEventManager
         }
     }
 
-    private async Task HandleTextInputAsync(ConsoleKeyInfo keyInfo, CancellationToken token)
+    private async Task HandleTextInputAsync(VNode keyTarget, ConsoleKeyInfo keyInfo, CancellationToken token)
     {
-        if (_focusManager.FocusedNode is not { } target)
+        // Type only into the element that received the key. When its keydown handler moved focus (for
+        // example by opening a dialog), the newly focused input must not get the key that opened it.
+        if (_focusManager.FocusedNode is not { } target || target.ID != keyTarget.ID)
         {
             return;
         }
