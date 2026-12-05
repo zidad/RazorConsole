@@ -627,6 +627,23 @@ public sealed class FocusManagerTests
     }
 
     [Fact]
+    public async Task FocusAsync_TargetNotYetRendered_SurvivesSnapshotWithoutFocusables()
+    {
+        var manager = new FocusManager();
+        var initial = CreateView(new[] { "first" }, focusedKey: null);
+
+        using var context = ConsoleLiveDisplayContext.CreateForTesting(new TestCanvas(), initial, new VdomDiffService());
+        using var session = manager.BeginSession(context, initial, CancellationToken.None);
+        await session.InitializationTask;
+
+        (await manager.FocusAsync("later", CancellationToken.None)).ShouldBeFalse();
+        PushInitialSnapshot(manager, CreateView(Array.Empty<string>(), focusedKey: null));
+        PushInitialSnapshot(manager, CreateView(new[] { "first", "later" }, focusedKey: null));
+
+        manager.CurrentFocusKey.ShouldBe("later");
+    }
+
+    [Fact]
     public async Task FocusAsync_TargetNotYetRendered_IsCancelledByTabNavigation()
     {
         var manager = new FocusManager();
@@ -684,6 +701,88 @@ public sealed class FocusManagerTests
         manager.CurrentFocusKey.ShouldBe("later");
     }
 
+    // The order AppHost and HeadlessTerminal start in: mount, begin the session with the mounted view, then subscribe.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task BeginSession_AppliesFocusRequestForTargetRenderedAfterFirstFrame(bool renderedWhileMounting, bool requestedBeforeSession)
+    {
+        using var renderer = TestHelpers.CreateTestRenderer();
+        var host = new LateTargetHost(renderedWhileMounting);
+        var manager = new FocusManager();
+
+        var initialView = ConsoleViewResult.FromSnapshot(
+            await renderer.MountComponentAsync(host, ParameterView.Empty, Xunit.TestContext.Current.CancellationToken));
+        if (!renderedWhileMounting)
+        {
+            await renderer.Dispatcher.InvokeAsync(host.ShowTarget);
+        }
+
+        if (requestedBeforeSession)
+        {
+            await manager.FocusAsync(LateTargetHost.TargetKey, CancellationToken.None);
+        }
+
+        using var context = ConsoleLiveDisplayContext.CreateForTesting(new TestCanvas(), initialView, new VdomDiffService());
+        using var session = manager.BeginSession(context, initialView, CancellationToken.None);
+        using var subscription = renderer.Subscribe(manager);
+        await session.InitializationTask;
+        if (!requestedBeforeSession)
+        {
+            await manager.FocusAsync(LateTargetHost.TargetKey, CancellationToken.None);
+        }
+
+        await WaitForFocusKeyAsync(manager, LateTargetHost.TargetKey);
+    }
+
+    [Fact]
+    public async Task BeginSession_ManagerReusedWithNewRenderer_FollowsTheNewRenderer()
+    {
+        var manager = new FocusManager();
+        using (var first = TestHelpers.CreateTestRenderer())
+        {
+            await StartAsync(first, new LateTargetHost(showWhileMounting: false), manager, () =>
+            {
+                manager.CurrentFocusKey.ShouldNotBeNull();
+                return Task.CompletedTask;
+            });
+        }
+
+        using var second = TestHelpers.CreateTestRenderer();
+        var host = new LateTargetHost(showWhileMounting: false);
+        await StartAsync(second, host, manager, async () =>
+        {
+            await second.Dispatcher.InvokeAsync(host.ShowTarget);
+            await manager.FocusAsync(LateTargetHost.TargetKey, CancellationToken.None);
+            await WaitForFocusKeyAsync(manager, LateTargetHost.TargetKey);
+        });
+    }
+
+    private static async Task StartAsync(ConsoleRenderer renderer, IComponent host, FocusManager manager, Func<Task> body)
+    {
+        var view = ConsoleViewResult.FromSnapshot(
+            await renderer.MountComponentAsync(host, ParameterView.Empty, Xunit.TestContext.Current.CancellationToken));
+        using var context = ConsoleLiveDisplayContext.CreateForTesting(new TestCanvas(), view, new VdomDiffService());
+        using var session = manager.BeginSession(context, view, CancellationToken.None);
+        using var subscription = renderer.Subscribe(manager);
+        await session.InitializationTask;
+        await body();
+    }
+
+    // Notifications reach observers off the render thread: wait for the expected focus rather than assert at once.
+    private static async Task WaitForFocusKeyAsync(FocusManager manager, string key)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (manager.CurrentFocusKey != key && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(10, Xunit.TestContext.Current.CancellationToken);
+        }
+
+        manager.CurrentFocusKey.ShouldBe(key);
+    }
+
     [Fact]
     public async Task FocusChange_PreviousTargetRerendered_FocusOutReachesItsNewHandler()
     {
@@ -705,6 +804,55 @@ public sealed class FocusManagerTests
         dispatcher.Events.ShouldContain(("focusout", 13UL));
         dispatcher.Events.ShouldContain(("focus", 4UL));
         dispatcher.Events.ShouldNotContain(("focusout", 3UL));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnNext_FocusedElementRerenderedInPlace_DoesNotDispatchFocusAgain(bool withFocusKey)
+    {
+        var dispatcher = new TestFocusEventDispatcher();
+        var manager = new FocusManager(dispatcher);
+        var view = CreateInputsView(firstIdBase: 1UL, withFocusKey, firstElementId: "first-element");
+        dispatcher.RenderedRoot = view.VdomRoot;
+
+        using var context = ConsoleLiveDisplayContext.CreateForTesting(new TestCanvas(), view, new VdomDiffService());
+        using var session = manager.BeginSession(context, view, CancellationToken.None);
+        await session.InitializationTask;
+        PushInitialSnapshot(manager, view);
+        manager.CurrentFocusKey.ShouldBe("first");
+        dispatcher.Events.Clear();
+
+        // A focus handler that re-renders its element would otherwise get focus again on every render, forever.
+        var rerendered = CreateInputsView(firstIdBase: 11UL, withFocusKey, firstElementId: "first-element");
+        dispatcher.RenderedRoot = rerendered.VdomRoot;
+        PushInitialSnapshot(manager, rerendered);
+
+        manager.CurrentFocusKey.ShouldBe("first");
+        dispatcher.Events.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task OnNext_FocusedElementReplacedAtTheSameKey_GetsFocusEvents()
+    {
+        var dispatcher = new TestFocusEventDispatcher();
+        var manager = new FocusManager(dispatcher);
+        var view = CreateInputsView(firstIdBase: 1UL, firstElementId: "first-element");
+        dispatcher.RenderedRoot = view.VdomRoot;
+
+        using var context = ConsoleLiveDisplayContext.CreateForTesting(new TestCanvas(), view, new VdomDiffService());
+        using var session = manager.BeginSession(context, view, CancellationToken.None);
+        await session.InitializationTask;
+        PushInitialSnapshot(manager, view);
+        dispatcher.Events.Clear();
+
+        // E.g. a component re-created by a changed @key: the new instance has to learn it has focus.
+        var replaced = CreateInputsView(firstIdBase: 11UL, firstElementId: "replacement");
+        dispatcher.RenderedRoot = replaced.VdomRoot;
+        PushInitialSnapshot(manager, replaced);
+
+        manager.CurrentFocusKey.ShouldBe("first");
+        dispatcher.Events.ShouldBe(new[] { ("focusin", 12UL), ("focus", 11UL) });
     }
 
     [Fact]
@@ -776,10 +924,20 @@ public sealed class FocusManagerTests
     private static ConsoleRenderer.RenderSnapshot ToSnapshot(ConsoleViewResult view, long sequence)
         => new ConsoleRenderer.RenderSnapshot(view.VdomRoot, view.Source, view.AnimatedRenderables) with { Sequence = sequence };
 
-    private static ConsoleViewResult CreateInputsView(ulong firstIdBase)
+    private static ConsoleViewResult CreateInputsView(ulong firstIdBase, bool withFocusKey = false, string? firstElementId = null)
     {
         var first = VNode.CreateElement("input");
+        if (firstElementId is not null)
+        {
+            first.ID = firstElementId;
+        }
+
         first.SetKey("first");
+        if (withFocusKey)
+        {
+            first.SetAttribute("data-focus-key", "first-instance");
+        }
+
         first.SetEvent("onfocus", firstIdBase);
         first.SetEvent("onfocusin", firstIdBase + 1);
         first.SetEvent("onfocusout", firstIdBase + 2);
@@ -983,6 +1141,47 @@ public sealed class FocusManagerTests
                 builder.OpenComponent<FocusableLeaf>(3);
                 builder.SetKey("test");
                 builder.AddAttribute(4, nameof(FocusableLeaf.Label), "second");
+                builder.CloseComponent();
+            }
+
+            builder.CloseElement();
+        }
+    }
+
+    private sealed class LateTargetHost(bool showWhileMounting) : ComponentBase
+    {
+        public const string TargetKey = "late";
+
+        private bool _showTarget;
+
+        public void ShowTarget()
+        {
+            _showTarget = true;
+            StateHasChanged();
+        }
+
+        protected override async Task OnInitializedAsync()
+        {
+            if (showWhileMounting)
+            {
+                await Task.Yield();
+                _showTarget = true;
+            }
+        }
+
+        protected override void BuildRenderTree(RenderTreeBuilder builder)
+        {
+            builder.OpenElement(0, "div");
+
+            builder.OpenComponent<FocusableLeaf>(1);
+            builder.AddAttribute(2, nameof(FocusableLeaf.Label), "first");
+            builder.CloseComponent();
+
+            if (_showTarget)
+            {
+                builder.OpenComponent<FocusableLeaf>(3);
+                builder.SetKey(TargetKey);
+                builder.AddAttribute(4, nameof(FocusableLeaf.Label), "late");
                 builder.CloseComponent();
             }
 
